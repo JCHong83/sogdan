@@ -13,6 +13,8 @@ const adminUrl = (process.env.ADMIN_URL ?? `${backendUrl}/admin`).replace(/\/$/,
 
 const nextConfig: NextConfig = {
   cacheComponents: true,
+  // A self-contained server in .next/standalone, for the Docker image (Dockerfile).
+  output: "standalone",
   poweredByHeader: false,
   async headers() {
     return [{ source: "/:path*", headers: securityHeaders }];

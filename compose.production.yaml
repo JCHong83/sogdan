@@ -1,0 +1,228 @@
+# Production stack for one server run by Coolify (Docker Compose build pack).
+# Set the variables in Coolify's Environment Variables screen; ${VAR:?} ones are
+# required. Domains are assigned per service in Coolify (docs/deployment.md):
+#   web    -> https://sogdan.com      (container port 3000)
+#   api    -> https://api.sogdan.com  (container port 8000; admin panel, Stripe webhook)
+#   reverb -> https://ws.sogdan.com   (container port 8080; WebSockets)
+# Nothing else is reachable from outside: no ports are published.
+# The development stack is compose.yaml.
+
+name: sogdan
+
+x-laravel-env: &laravel-env
+  APP_NAME: Sogdan
+  APP_ENV: production
+  APP_DEBUG: "false"
+  APP_KEY: ${APP_KEY:?}
+  APP_URL: ${APP_URL:?}
+  FRONTEND_URL: ${FRONTEND_URL:?}
+  SANCTUM_STATEFUL_DOMAINS: ${SANCTUM_STATEFUL_DOMAINS:?}
+  SESSION_DRIVER: database
+  SESSION_DOMAIN: "null"
+  SESSION_SECURE_COOKIE: "true"
+  # Requests come only through Coolify's proxy or the website container.
+  TRUSTED_PROXIES: "*"
+  FRONTEND_API_KEY: ${FRONTEND_API_KEY:?}
+  ADMIN_ALLOWED_IPS: ${ADMIN_ALLOWED_IPS:-}
+
+  LOG_CHANNEL: stack
+  LOG_STACK: daily
+  LOG_DAILY_DAYS: "30"
+  LOG_LEVEL: ${LOG_LEVEL:-warning}
+
+  DB_CONNECTION: pgsql
+  DB_HOST: postgres
+  DB_PORT: "5432"
+  DB_DATABASE: sogdan
+  DB_USERNAME: sogdan
+  DB_PASSWORD: ${DB_PASSWORD:?}
+  CACHE_STORE: redis
+  QUEUE_CONNECTION: redis
+  REDIS_CLIENT: predis
+  REDIS_HOST: redis
+  REDIS_PASSWORD: "null"
+
+  BROADCAST_CONNECTION: reverb
+  REVERB_APP_ID: ${REVERB_APP_ID:-sogdan}
+  REVERB_APP_KEY: ${REVERB_APP_KEY:?}
+  REVERB_APP_SECRET: ${REVERB_APP_SECRET:?}
+  # The API publishes to Reverb inside the Docker network; browsers use ws.sogdan.com.
+  REVERB_HOST: reverb
+  REVERB_PORT: "8080"
+  REVERB_SCHEME: http
+
+  SCOUT_DRIVER: meilisearch
+  SCOUT_QUEUE: "true"
+  MEILISEARCH_HOST: http://meilisearch:7700
+  MEILISEARCH_KEY: ${MEILI_MASTER_KEY:?}
+
+  # Files: S3-compatible storage (Cloudflare R2). Media bucket public, attachments private.
+  FILESYSTEM_DISK: s3
+  MEDIA_DISK: s3
+  MESSAGING_DISK: attachments
+  AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID:?}
+  AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY:?}
+  AWS_DEFAULT_REGION: ${AWS_DEFAULT_REGION:-auto}
+  AWS_ENDPOINT: ${AWS_ENDPOINT:?}
+  AWS_BUCKET: ${AWS_BUCKET:?}
+  AWS_URL: ${AWS_URL:?}
+  AWS_USE_PATH_STYLE_ENDPOINT: ${AWS_USE_PATH_STYLE_ENDPOINT:-false}
+  ATTACHMENTS_BUCKET: ${ATTACHMENTS_BUCKET:?}
+
+  # Email: any SMTP service (Amazon SES: email-smtp.<region>.amazonaws.com, port 587).
+  MAIL_MAILER: smtp
+  MAIL_HOST: ${MAIL_HOST:?}
+  MAIL_PORT: ${MAIL_PORT:-587}
+  MAIL_USERNAME: ${MAIL_USERNAME:?}
+  MAIL_PASSWORD: ${MAIL_PASSWORD:?}
+  MAIL_FROM_ADDRESS: ${MAIL_FROM_ADDRESS:-hello@sogdan.com}
+  MAIL_FROM_NAME: Sogdan
+
+  STRIPE_KEY: ${STRIPE_KEY:-}
+  STRIPE_SECRET: ${STRIPE_SECRET:-}
+  STRIPE_WEBHOOK_SECRET: ${STRIPE_WEBHOOK_SECRET:-}
+  STRIPE_PRICE_PRO_MONTHLY: ${STRIPE_PRICE_PRO_MONTHLY:-}
+  STRIPE_PRICE_PRO_YEARLY: ${STRIPE_PRICE_PRO_YEARLY:-}
+  CASHIER_CURRENCY: eur
+
+  TRANSLATION_DRIVER: ${TRANSLATION_DRIVER:-null}
+  DEEPL_KEY: ${DEEPL_KEY:-}
+  AI_SEARCH_DRIVER: ${AI_SEARCH_DRIVER:-null}
+  ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+  AI_SEARCH_MODEL: ${AI_SEARCH_MODEL:-claude-haiku-5-5}
+
+  SENTRY_LARAVEL_DSN: ${SENTRY_LARAVEL_DSN:-}
+  SENTRY_TRACES_SAMPLE_RATE: ${SENTRY_TRACES_SAMPLE_RATE:-0}
+
+x-laravel: &laravel
+  build:
+    context: ./backend
+  restart: unless-stopped
+  # The base image's health check asks Caddy's admin API, which is off; the api
+  # service has its own below.
+  healthcheck:
+    disable: true
+  volumes:
+    - storage:/app/storage
+  depends_on:
+    postgres:
+      condition: service_healthy
+    redis:
+      condition: service_started
+    meilisearch:
+      condition: service_started
+
+services:
+  api:
+    <<: *laravel
+    environment:
+      <<: *laravel-env
+      RUN_MIGRATIONS: "true"
+    expose:
+      - "8000"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8000/up"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 60s
+
+  queue:
+    <<: *laravel
+    environment: *laravel-env
+    command: ["php", "artisan", "queue:work", "--tries=3", "--max-time=3600"]
+    stop_grace_period: 60s
+
+  scheduler:
+    <<: *laravel
+    environment: *laravel-env
+    command: ["php", "artisan", "schedule:work"]
+
+  reverb:
+    <<: *laravel
+    environment: *laravel-env
+    command: ["php", "artisan", "reverb:start", "--host=0.0.0.0", "--port=8080"]
+    expose:
+      - "8080"
+
+  web:
+    build:
+      context: ./frontend
+      args:
+        BACKEND_URL: http://api:8000
+        ADMIN_URL: ${APP_URL:?}/admin
+        NEXT_PUBLIC_SITE_URL: ${FRONTEND_URL:?}
+        NEXT_PUBLIC_REVERB_APP_KEY: ${REVERB_APP_KEY:?}
+        NEXT_PUBLIC_REVERB_HOST: ${REVERB_PUBLIC_HOST:?}
+        NEXT_PUBLIC_REVERB_PORT: "443"
+        NEXT_PUBLIC_REVERB_SCHEME: https
+        NEXT_PUBLIC_PLAUSIBLE_DOMAIN: ${PLAUSIBLE_DOMAIN:-}
+        NEXT_PUBLIC_SENTRY_DSN: ${NEXT_PUBLIC_SENTRY_DSN:-}
+        SENTRY_AUTH_TOKEN: ${SENTRY_AUTH_TOKEN:-}
+        SENTRY_ORG: ${SENTRY_ORG:-}
+        SENTRY_PROJECT: ${SENTRY_PROJECT:-}
+    restart: unless-stopped
+    environment:
+      BACKEND_URL: http://api:8000
+      FRONTEND_API_KEY: ${FRONTEND_API_KEY:?}
+    expose:
+      - "3000"
+    depends_on:
+      - api
+
+  postgres:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: sogdan
+      POSTGRES_USER: sogdan
+      POSTGRES_PASSWORD: ${DB_PASSWORD:?}
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U sogdan -d sogdan"]
+      interval: 5s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    # Append-only file, so queued jobs survive a restart.
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - redis-data:/data
+
+  meilisearch:
+    image: getmeili/meilisearch:v1.15
+    restart: unless-stopped
+    environment:
+      MEILI_ENV: production
+      MEILI_MASTER_KEY: ${MEILI_MASTER_KEY:?}
+      MEILI_NO_ANALYTICS: "true"
+    volumes:
+      - meilisearch-data:/meili_data
+
+  backup:
+    build:
+      context: ./backend/docker/backup
+    restart: unless-stopped
+    environment:
+      PGHOST: postgres
+      PGUSER: sogdan
+      PGPASSWORD: ${DB_PASSWORD:?}
+      PGDATABASE: sogdan
+      BACKUP_BUCKET: ${BACKUP_BUCKET:?}
+      BACKUP_ENDPOINT: ${AWS_ENDPOINT:?}
+      AWS_ACCESS_KEY_ID: ${BACKUP_ACCESS_KEY_ID:?}
+      AWS_SECRET_ACCESS_KEY: ${BACKUP_SECRET_ACCESS_KEY:?}
+      BACKUP_INTERVAL_SECONDS: ${BACKUP_INTERVAL_SECONDS:-3600}
+      BACKUP_PING_URL: ${BACKUP_PING_URL:-}
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+volumes:
+  storage:
+  postgres-data:
+  redis-data:
+  meilisearch-data:
